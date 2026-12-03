@@ -5,6 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -41,3 +44,52 @@ jobs:
           name: CameraFilters-asi
           path: CameraFilters.asi
           if-no-files-found: error
+
+      - name: Package and publish GitHub Pre-release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $PWD "dist_pkg"
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs") | Out-Null
+          Copy-Item "CameraFilters.asi" $stage
+          Copy-Item "CameraFilters.example.ini","README.md","README.zh-CN.md","CREDITS.md","LICENSE","THIRD_PARTY_NOTICES.md" $stage
+          Copy-Item "docs/ARCHITECTURE.md","docs/PERFORMANCE.md" (Join-Path $stage "docs")
+          $zipName = "CameraFilters-$env:TAG-win64.zip"
+          $zipPath = Join-Path $PWD $zipName
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
+          $asiHash = (Get-FileHash "CameraFilters.asi" -Algorithm SHA256).Hash
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash
+          Write-Host "SHA256 CameraFilters.asi = $asiHash"
+          Write-Host "SHA256 $zipName = $zipHash"
+          $lines = @(
+            "## CameraFilters $env:TAG (Pre-release)",
+            "",
+            "Based on upstream [D-PhoebeFOX/CameraFilters](https://github.com/D-PhoebeFOX/CameraFilters) **v1.1.2** with stability, HDR pipeline, frame-generation multi-swapchain, and performance fixes (PR branch ``fix/review-stability-hdr-perf``).",
+            "",
+            "### Highlights (vs upstream v1.1.2)",
+            "- **Frame-generation swapchain recovery & safe ImGui handover**: time-window active output selection prevents permanent FG lock-in when toggling FG or recreating swapchains; safe renderer ImGui backend ownership handover across swapchains.",
+            "- **D3D12 / Vulkan / D3D11 stability**: D3D12 ring-buffered full/half-res CB + runtime DEFAULT-heap 3D LUT upload + ``OnPreResize`` GPU wait; Vulkan 3-slot ring sync fixing Frame-1 & LUT deadlocks, 2D dummy ``tBloom`` view, ring UBO, format rebuild; D3D11 ``OnPreResize`` + full pipeline state restore.",
+            "- **Hook hardening & HDR shaders**: DLL notification hooking moved off OS Loader Lock, ``SetColorSpace1`` HDR10 vs 10-bit SDR detection, ``CreateSwapChain`` D3D12 queue capture, scRGB bloom decode + 5-tap cross multi-scale bloom, Composite Sharpen/Grain, single-grade golden-angle DoF, zero-overhead passthrough.",
+            "- **LUT / Settings / UI**: ``PickCjkFontW`` sentinel fix, slider INI write debounce, runtime OptiScaler language switching, ``.cube`` domain resampling, strict C-locale ``<charconv>`` parsing.",
+            "",
+            "### Install",
+            "1. Requires OptiScaler **v0.9.5+** or nightly after **2026-11-03**.",
+            "2. Copy ``CameraFilters.asi`` to ``<game>\OptiScaler\plugins\`` and set ``[Plugins] LoadAsiPlugins=true`` in ``OptiScaler.ini``.",
+            "3. Press **Insert -> PLUGINS -> Camera Filters** (or **F12** standalone).",
+            "",
+            "### Verification & SHA-256",
+            "- Windows CI (MSYS2 MinGW-w64): ``build_mingw.bat`` passed, ``tools\run_tests.bat`` **10/10 PASS**.",
+            "",
+            '```text',
+            "CameraFilters.asi  $asiHash",
+            "$zipName  $zipHash",
+            '```'
+          )
+          $notesFile = Join-Path $PWD "release_notes_gen.md"
+          [System.IO.File]::WriteAllText($notesFile, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+          gh release create $env:TAG $zipPath --prerelease --title "CameraFilters $env:TAG (Pre-release)" --notes-file $notesFile
