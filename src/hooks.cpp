@@ -342,6 +342,7 @@ public:
         *ppv = nullptr;
         return E_NOINTERFACE;
     }
+    void Detach() { sc_ = nullptr; }
     ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1) + 1); }
     ULONG STDMETHODCALLTYPE Release() override
     {
@@ -349,7 +350,8 @@ public:
         if (n == 0) {
             IDXGISwapChain* sc = sc_;
             delete this;
-            ResetSwapChainState(sc);
+            if (sc)
+                ResetSwapChainState(sc);
         }
         return n;
     }
@@ -364,8 +366,9 @@ void AttachSwapChainSentinel(IDXGISwapChain* sc)
     if (!sc)
         return;
     auto* s = new SwapChainSentinel(sc);
-    sc->SetPrivateDataInterface(kSwapChainSentinelGuid, s);
-    s->Release(); // swapchain now owns the sole reference
+    if (FAILED(sc->SetPrivateDataInterface(kSwapChainSentinelGuid, s)))
+        s->Detach(); // do not tear down the live renderer we just registered
+    s->Release(); // swapchain now owns the sole reference (or deletes detached sentinel)
 }
 // Clear any stale per-swapchain maps when a swap chain is destroyed or when
 // DXGI allocates a new swap chain at a recycled address.
