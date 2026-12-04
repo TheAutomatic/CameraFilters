@@ -76,6 +76,7 @@ struct VkFn {
     PFN_vkDestroyFence DestroyFence = nullptr;
     PFN_vkWaitForFences WaitForFences = nullptr;
     PFN_vkResetFences ResetFences = nullptr;
+    PFN_vkDeviceWaitIdle DeviceWaitIdle = nullptr;
     PFN_vkCreateCommandPool CreateCommandPool = nullptr;
     PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
     PFN_vkAllocateCommandBuffers AllocateCommandBuffers = nullptr;
@@ -353,6 +354,7 @@ bool VkRenderer::LoadFunctions()
     D(DestroyFence);
     D(WaitForFences);
     D(ResetFences);
+    D(DeviceWaitIdle);
     D(CreateCommandPool);
     D(DestroyCommandPool);
     D(AllocateCommandBuffers);
@@ -1336,6 +1338,10 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
             (cap->swapchain != sc_ || cap->swapchainExtent.width != scExtent_.width ||
              cap->swapchainExtent.height != scExtent_.height || formatChanged);
         if (scChanged) {
+            // Wait for device idle (not just filter fences) so the presentation
+            // engine is done waiting on the old swapchain's render-finished semaphores.
+            if (vk.DeviceWaitIdle)
+                vk.DeviceWaitIdle(device_);
             WaitAllSlots();
             sc_ = cap->swapchain;
             scFormat_ = cap->swapchainFormat;
