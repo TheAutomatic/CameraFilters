@@ -167,11 +167,11 @@ private:
     bool CreateStaticObjects();
     bool CreatePipelinesForFormat(VkFormat fmt);
     void DestroyPipelines();
-    bool CreateTargets();
+    bool CreateTargets(VkQueue submitQueue);
     void DestroyTargets();
     void RebuildSwapchain();
     void WaitAllSlots();
-    void EnsureImGui();
+    void EnsureImGui(VkQueue submitQueue);
     void ShutdownImGui();
     void MaybeRefreshLut(VkQueue queue);
     void RecordPasses(VkCommandBuffer cb, const FrameSlot& slot, uint32_t imageIndex, bool bloomOn, bool menuOpen);
@@ -913,7 +913,7 @@ bool VkRenderer::CreateStaticObjects()
     return true;
 }
 
-bool VkRenderer::CreateTargets()
+bool VkRenderer::CreateTargets(VkQueue submitQueue)
 {
     DestroyTargets();
 
@@ -969,7 +969,7 @@ bool VkRenderer::CreateTargets()
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1;
     si.pCommandBuffers = &uploadCb_;
-    if (vk.QueueSubmit(queue_, 1, &si, uploadFence_) == VK_SUCCESS)
+    if (vk.QueueSubmit(submitQueue, 1, &si, uploadFence_) == VK_SUCCESS)
         vk.WaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
 
     RefreshStaticDescriptorSets();
@@ -1231,7 +1231,7 @@ void VkRenderer::ShutdownImGui()
     menu::ReleaseRendererBackend(this);
 }
 
-void VkRenderer::EnsureImGui()
+void VkRenderer::EnsureImGui(VkQueue submitQueue)
 {
     if (imguiInited_)
         return;
@@ -1247,7 +1247,7 @@ void VkRenderer::EnsureImGui()
     info.PhysicalDevice = phys_;
     info.Device = device_;
     info.QueueFamily = family_;
-    info.Queue = queue_;
+    info.Queue = submitQueue;
     info.DescriptorPoolSize = 32;
     info.MinImageCount = static_cast<uint32_t>(scImages_.size());
     info.ImageCount = static_cast<uint32_t>(scImages_.size());
@@ -1291,7 +1291,7 @@ bool VkRenderer::Init(VkInstance instance, VkPhysicalDevice phys, VkDevice devic
 
     if (sc_ != VK_NULL_HANDLE)
         RebuildSwapchain();
-    if (!CreateTargets())
+    if (!CreateTargets(queue_))
         return false;
 
     ready_ = true;
@@ -1302,6 +1302,12 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
 {
     std::lock_guard<std::recursive_mutex> lk(g_mutex);
     if (!ready_ || !info || info->swapchainCount != 1 || !info->pSwapchains || !info->pImageIndices)
+        return original(queue, info);
+
+    // Command pools belong to family_; if the game presents on a queue from a
+    // different family, bypass instead of submitting mismatched command buffers.
+    uint32_t presentFamily = UINT32_MAX;
+    if (hooks::QueryVulkanQueueFamily(queue, &presentFamily) && presentFamily != family_)
         return original(queue, info);
 
     const bool wantFilter = g_settings.enabled && !filter::CompareActive();
@@ -1335,7 +1341,7 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
                 }
             }
             RebuildSwapchain();
-            if (!CreateTargets()) {
+            if (!CreateTargets(queue)) {
                 sc_ = VK_NULL_HANDLE;
                 return original(queue, info);
             }
@@ -1355,7 +1361,7 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
     if (menuOpen) {
         prevCtx = ImGui::GetCurrentContext();
         menu::MakeCurrent();
-        EnsureImGui();
+        EnsureImGui(queue);
     }
     const bool drawMenu = menuOpen && imguiInited_;
     if (!wantFilter && !drawMenu) {

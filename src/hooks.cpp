@@ -109,6 +109,7 @@ std::unordered_map<IDXGISwapChain*, ULONGLONG> g_swapChainLastPresentMs;
 // Queue captured for each swap chain. FG's queue must be used for FG's
 // swap chain; mixing the two removes the device (WuWa 0x887A002B).
 std::unordered_map<IDXGISwapChain*, ID3D12CommandQueue*> g_d3d12Queues;
+std::unordered_map<VkQueue, uint32_t> g_vkQueueFamilies;
 
 // NOTE: there is deliberately NO IAT patching layer here. When OptiScaler (or
 // another hooking tool) runs alongside us, IAT patches and inline hooks on the
@@ -932,6 +933,7 @@ VKAPI_ATTR void VKAPI_CALL MyVkGetDeviceQueue(VkDevice device, uint32_t queueFam
         fn(device, queueFamilyIndex, queueIndex, pQueue);
     if (pQueue && *pQueue) {
         std::lock_guard<std::mutex> lk(g_mutex);
+        g_vkQueueFamilies[*pQueue] = queueFamilyIndex;
         if (device == g_vk.device && queueFamilyIndex == g_vk.graphicsQueueFamily &&
             g_vk.graphicsQueue == VK_NULL_HANDLE)
             g_vk.graphicsQueue = *pQueue;
@@ -1585,6 +1587,18 @@ ID3D12CommandQueue* D3D12QueueForSwapChain(IDXGISwapChain* swapChain)
 const VulkanCapture* Vulkan()
 {
     return &g_vk;
+}
+
+bool QueryVulkanQueueFamily(VkQueue queue, uint32_t* outFamily)
+{
+    if (!queue || !outFamily)
+        return false;
+    std::lock_guard<std::mutex> lk(g_mutex);
+    auto it = g_vkQueueFamilies.find(queue);
+    if (it == g_vkQueueFamilies.end())
+        return false;
+    *outFamily = it->second;
+    return true;
 }
 
 } // namespace hooks
