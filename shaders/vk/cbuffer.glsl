@@ -185,7 +185,8 @@ vec3 ApplyColorGradingLinear(vec3 c)
     }
     if (abs(ubo.gamma - 1.0) > 1e-4)
         c = pow(max(c, vec3(0.0)), vec3(1.0 / max(ubo.gamma, 1e-4)));
-    return max(c, vec3(0.0));
+    // Leave out-of-gamut negative components intact for GamutMapLinear / scRGB.
+    return c;
 }
 
 vec3 DecodeToWorkLinear(vec3 c)

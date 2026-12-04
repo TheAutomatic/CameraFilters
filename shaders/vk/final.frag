@@ -154,9 +154,15 @@ void main()
     if ((ubo.flags & FLAG_LUT) != 0)
     {
         vec3 beforeLut = c;
-        vec3 lc = clamp(c, 0.0, 1.0);
+        // On scRGB (linear nits/80), shape through PQ so highlights > 80 nits
+        // are not clipped to 1.0 when sampling the [0, 1] 3D LUT.
+        bool scrgbLut = (ubo.flags & FLAG_SCRGB) != 0;
+        vec3 lc = scrgbLut ? FromDisplayLinear(ToDisplayLinearSCRGB(c)) : c;
+        lc = clamp(lc, 0.0, 1.0);
         vec3 uvw = lc * ((ubo.lutSize - 1.0) / ubo.lutSize) + (0.5 / ubo.lutSize);
         c = texture(tLut, uvw).rgb;
+        if (scrgbLut)
+            c = FromDisplayLinearSCRGB(ToDisplayLinear(c));
         c = mix(c, beforeLut, hudGrade);
     }
 

@@ -211,7 +211,9 @@ float3 ApplyColorGradingLinear(float3 c)
     // for the common gamma = 1 case.
     if (abs(gamma - 1.0) > 1e-4)
         c = pow(max(c, 0.0), 1.0 / max(gamma, 1e-4));
-    return max(c, 0.0);
+    // Leave out-of-gamut negative components intact so GamutMapLinear can
+    // compress them and scRGB wide-gamut colors are not prematurely clipped.
+    return c;
 }
 
 float3 DecodeToWorkLinear(float3 c)
@@ -605,9 +607,15 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     if (flags & FLAG_LUT)
     {
         float3 beforeLut = c;
-        float3 lc = clamp(c, 0.0, 1.0);
+        // On scRGB (linear nits/80), shape through PQ so highlights > 80 nits
+        // are not clipped to 1.0 when sampling the [0, 1] 3D LUT.
+        const bool scrgbLut = (flags & FLAG_SCRGB) != 0;
+        float3 lc = scrgbLut ? FromDisplayLinear(ToDisplayLinearSCRGB(c)) : c;
+        lc = clamp(lc, 0.0, 1.0);
         float3 uvw = lc * ((lutSize - 1.0) / lutSize) + (0.5 / lutSize);
         c = tLut.SampleLevel(sLinear, uvw, 0.0).rgb;
+        if (scrgbLut)
+            c = FromDisplayLinearSCRGB(ToDisplayLinear(c));
         c = lerp(c, beforeLut, hudGrade);
     }
 
