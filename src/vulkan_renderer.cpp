@@ -1301,7 +1301,7 @@ bool VkRenderer::Init(VkInstance instance, VkPhysicalDevice phys, VkDevice devic
 VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vkQueuePresentKHR original)
 {
     std::lock_guard<std::recursive_mutex> lk(g_mutex);
-    if (!ready_ || !info || info->swapchainCount == 0)
+    if (!ready_ || !info || info->swapchainCount != 1 || !info->pSwapchains || !info->pImageIndices)
         return original(queue, info);
 
     const bool wantFilter = g_settings.enabled && !filter::CompareActive();
@@ -1316,30 +1316,35 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
         return original(queue, info); // zero-overhead passthrough
 
     const hooks::VulkanCapture* cap = hooks::Vulkan();
-    const bool formatChanged = (cap->swapchain != VK_NULL_HANDLE && cap->swapchainFormat != scFormat_);
-    const bool scChanged =
-        (cap->swapchain != VK_NULL_HANDLE &&
-         (cap->swapchain != sc_ || cap->swapchainExtent.width != scExtent_.width ||
-          cap->swapchainExtent.height != scExtent_.height || formatChanged));
-    if (scChanged) {
-        WaitAllSlots();
-        sc_ = cap->swapchain;
-        scFormat_ = cap->swapchainFormat;
-        scColorSpace_ = cap->swapchainColorSpace;
-        scExtent_ = cap->swapchainExtent;
-        if (formatChanged) {
-            ShutdownImGui();
-            if (!CreatePipelinesForFormat(scFormat_))
+    if (cap->swapchain != VK_NULL_HANDLE && info->pSwapchains[0] == cap->swapchain) {
+        const bool formatChanged = (cap->swapchainFormat != scFormat_);
+        const bool scChanged =
+            (cap->swapchain != sc_ || cap->swapchainExtent.width != scExtent_.width ||
+             cap->swapchainExtent.height != scExtent_.height || formatChanged);
+        if (scChanged) {
+            WaitAllSlots();
+            sc_ = cap->swapchain;
+            scFormat_ = cap->swapchainFormat;
+            scColorSpace_ = cap->swapchainColorSpace;
+            scExtent_ = cap->swapchainExtent;
+            if (formatChanged) {
+                ShutdownImGui();
+                if (!CreatePipelinesForFormat(scFormat_)) {
+                    sc_ = VK_NULL_HANDLE;
+                    return original(queue, info);
+                }
+            }
+            RebuildSwapchain();
+            if (!CreateTargets()) {
+                sc_ = VK_NULL_HANDLE;
                 return original(queue, info);
+            }
+        } else {
+            scColorSpace_ = cap->swapchainColorSpace;
         }
-        RebuildSwapchain();
-        if (!CreateTargets())
-            return original(queue, info);
-    } else if (cap->swapchain != VK_NULL_HANDLE) {
-        scColorSpace_ = cap->swapchainColorSpace;
     }
 
-    if (sc_ == VK_NULL_HANDLE || scImages_.empty())
+    if (sc_ == VK_NULL_HANDLE || scImages_.empty() || info->pSwapchains[0] != sc_)
         return original(queue, info);
 
     uint32_t imageIndex = info->pImageIndices[0];
