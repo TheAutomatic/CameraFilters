@@ -43,6 +43,7 @@ namespace {
 #endif
 
 std::mutex g_mutex; // guards maps, captured contexts, and hook registration
+std::mutex g_hookInstallMutex; // serializes one-time vtable detour installers
 bool g_installed = false;
 std::atomic<long> g_hookedCount{ 0 };
 
@@ -683,6 +684,9 @@ void HookD3D12QueueMethods(ID3D12CommandQueue* queue)
 {
     if (!queue || g_d3d12QueueHooked.load())
         return;
+    std::lock_guard<std::mutex> lk(g_hookInstallMutex);
+    if (g_d3d12QueueHooked.load())
+        return;
     void** vt = *reinterpret_cast<void***>(queue);
     void* execute = vt[10]; // ID3D12CommandQueue::ExecuteCommandLists
     if (!execute)
@@ -1126,6 +1130,9 @@ void HookSwapChainMethods(IDXGISwapChain* sc)
 {
     if (!sc || g_presentHooked.load())
         return;
+    std::lock_guard<std::mutex> lk(g_hookInstallMutex);
+    if (g_presentHooked.load())
+        return;
 
     void** vt = *reinterpret_cast<void***>(sc);
     void* present = vt[8];
@@ -1217,6 +1224,9 @@ void HookSwapChainMethods(IDXGISwapChain* sc)
 void HookFactoryMethods(IDXGIFactory* factory)
 {
     if (!factory || g_factoryHooked.load())
+        return;
+    std::lock_guard<std::mutex> lk(g_hookInstallMutex);
+    if (g_factoryHooked.load())
         return;
     void** vt = *reinterpret_cast<void***>(factory);
     void* create = vt[10];
@@ -1311,6 +1321,11 @@ void InlineHookOne(InlineTarget& t, bool allowLoad)
     LPVOID tramp = nullptr;
     MH_STATUS st = MH_CreateHook(target, t.hookFn, &tramp);
     if (st == MH_OK) {
+        // Pin the hooked module so probing/FreeLibrary (e.g. vulkan-1.dll)
+        // cannot unload it while MinHook still holds an entry at that base.
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(target), &pinned);
         // ALWAYS take the MH trampoline: calling the raw export address after
         // MH patched it would recurse into our own hook and blow the stack.
         *t.origSlot = tramp;
