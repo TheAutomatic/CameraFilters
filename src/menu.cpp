@@ -47,7 +47,9 @@ bool g_open = false;
 bool g_standaloneEnabled = true;
 ImGuiContext* g_ctx = nullptr;
 ImGuiIO* g_io = nullptr;
-std::mutex g_inputMutex;
+// Recursive because ImGui_ImplWin32_WndProcHandlerEx calls ReleaseCapture()
+// on mouse release, synchronously reentering MenuWndProc with WM_CAPTURECHANGED.
+std::recursive_mutex g_inputMutex;
 std::atomic<bool> g_wantCaptureMouse{ false };
 std::atomic<bool> g_wantCaptureKeyboard{ false };
 RenderApi g_activeBackend = RenderApi::None;
@@ -191,7 +193,7 @@ LRESULT CALLBACK MenuWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     bool initialized = false;
     {
-        std::lock_guard<std::mutex> lk(g_inputMutex);
+        std::lock_guard<std::recursive_mutex> lk(g_inputMutex);
         if (g_initialized && g_io) {
             initialized = true;
             // Use WndProcHandlerEx so the window thread never mutates the
@@ -618,7 +620,7 @@ void Init(void* window)
     }
 
     {
-        std::lock_guard<std::mutex> lk(g_inputMutex);
+        std::lock_guard<std::recursive_mutex> lk(g_inputMutex);
         g_io = &io;
         g_initialized = true;
     }
@@ -768,7 +770,7 @@ void NewFrame()
         break;
     }
     {
-        std::lock_guard<std::mutex> lk(g_inputMutex);
+        std::lock_guard<std::recursive_mutex> lk(g_inputMutex);
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
         g_wantCaptureMouse.store(ImGui::GetIO().WantCaptureMouse, std::memory_order_relaxed);
