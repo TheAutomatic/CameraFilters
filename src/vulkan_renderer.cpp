@@ -261,6 +261,7 @@ private:
     std::vector<VkImage> scImages_;
     std::vector<VkImageView> scViews_;
     std::vector<VkFramebuffer> fbFinal_;
+    std::vector<VkSemaphore> scRenderFinished_;
 
     bool imguiInited_ = false;
     unsigned frame_ = 0;
@@ -1018,6 +1019,9 @@ void VkRenderer::DestroyTargets()
 
 void VkRenderer::RebuildSwapchain()
 {
+    for (auto sem : scRenderFinished_)
+        vk.DestroySemaphore(device_, sem, nullptr);
+    scRenderFinished_.clear();
     for (auto fb : fbFinal_)
         vk.DestroyFramebuffer(device_, fb, nullptr);
     fbFinal_.clear();
@@ -1056,6 +1060,10 @@ void VkRenderer::RebuildSwapchain()
         VkFramebuffer fb = VK_NULL_HANDLE;
         vk.CreateFramebuffer(device_, &fbci, nullptr, &fb);
         fbFinal_.push_back(fb);
+        VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        VkSemaphore sem = VK_NULL_HANDLE;
+        vk.CreateSemaphore(device_, &sci, nullptr, &sem);
+        scRenderFinished_.push_back(sem);
     }
 }
 
@@ -1249,8 +1257,8 @@ void VkRenderer::EnsureImGui(VkQueue submitQueue)
     info.QueueFamily = family_;
     info.Queue = submitQueue;
     info.DescriptorPoolSize = 32;
-    info.MinImageCount = static_cast<uint32_t>(scImages_.size());
-    info.ImageCount = static_cast<uint32_t>(scImages_.size());
+    info.MinImageCount = std::max(2u, static_cast<uint32_t>(scImages_.size()));
+    info.ImageCount = std::max(static_cast<uint32_t>(scImages_.size()), kSlots);
     info.PipelineInfoMain.RenderPass = rpFinal_;
     info.PipelineInfoMain.Subpass = 0;
     info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
@@ -1433,8 +1441,11 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
     si.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
     si.commandBufferCount = 1;
     si.pCommandBuffers = &slot.cb;
+    VkSemaphore renderSem = (imageIndex < scRenderFinished_.size() && scRenderFinished_[imageIndex] != VK_NULL_HANDLE)
+                                ? scRenderFinished_[imageIndex]
+                                : slot.sem;
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &slot.sem;
+    si.pSignalSemaphores = &renderSem;
     vk.ResetFences(device_, 1, &slot.fence);
     if (vk.QueueSubmit(queue, 1, &si, slot.fence) != VK_SUCCESS)
         return original(queue, info);
@@ -1450,7 +1461,7 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
 
     VkPresentInfoKHR pi = *info;
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &slot.sem;
+    pi.pWaitSemaphores = &renderSem;
     return original(queue, &pi);
 }
 
@@ -1461,6 +1472,9 @@ void VkRenderer::Destroy()
         return;
     WaitAllSlots();
     ShutdownImGui();
+    for (auto sem : scRenderFinished_)
+        vk.DestroySemaphore(device_, sem, nullptr);
+    scRenderFinished_.clear();
     for (auto fb : fbFinal_)
         vk.DestroyFramebuffer(device_, fb, nullptr);
     fbFinal_.clear();
