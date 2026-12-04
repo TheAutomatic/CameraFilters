@@ -1037,17 +1037,19 @@ void D3D12Renderer::OnPresent(IDXGISwapChain* swapChain)
                 auto b0 = CD3DX12_RESOURCE_BARRIER::Transition(bb, D3D12_RESOURCE_STATE_PRESENT,
                                                                D3D12_RESOURCE_STATE_RENDER_TARGET);
                 list->ResourceBarrier(1, &b0);
-                D3D12_CPU_DESCRIPTOR_HANDLE hBb = RtvCpu(bbIndex);
-                list->OMSetRenderTargets(1, &hBb, FALSE, nullptr);
-                D3D12_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(bd.Width), static_cast<float>(bd.Height),
-                                      0.0f, 1.0f };
-                D3D12_RECT sc = { 0, 0, static_cast<LONG>(bd.Width), static_cast<LONG>(bd.Height) };
-                list->RSSetViewports(1, &vp);
-                list->RSSetScissorRects(1, &sc);
-                ID3D12DescriptorHeap* heaps[] = { srvHeap_ };
-                list->SetDescriptorHeaps(1, heaps);
                 drew = true;
             }
+            // Always bind the back buffer RTV, viewport, scissor, and SRV heap:
+            // the merged filter path copies rt1 -> bb and leaves rt1 bound as OM RT.
+            D3D12_CPU_DESCRIPTOR_HANDLE hBb = RtvCpu(bbIndex);
+            list->OMSetRenderTargets(1, &hBb, FALSE, nullptr);
+            D3D12_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(bd.Width), static_cast<float>(bd.Height),
+                                  0.0f, 1.0f };
+            D3D12_RECT sc = { 0, 0, static_cast<LONG>(bd.Width), static_cast<LONG>(bd.Height) };
+            list->RSSetViewports(1, &vp);
+            list->RSSetScissorRects(1, &sc);
+            ID3D12DescriptorHeap* heaps[] = { srvHeap_ };
+            list->SetDescriptorHeaps(1, heaps);
             menu::NewFrame();
             ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
         }
