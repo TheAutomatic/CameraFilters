@@ -139,11 +139,10 @@ private:
     ID3D11Texture2D* bloomTex_[2] = {};
     ID3D11ShaderResourceView* bloomSrv_[2] = {};
     ID3D11RenderTargetView* bloomRtv_[2] = {};
-    // Flip-model swap chains rotate between 2-4 buffers; keep one RTV per
-    // buffer index instead of always using GetBuffer(0).
-    static constexpr int kMaxBuffers = 4;
-    ID3D11RenderTargetView* bbRtv_[kMaxBuffers] = {};
-    ID3D11Texture2D* bbForRtv_[kMaxBuffers] = {};
+    // In D3D11 (including flip-model swap chains), GetBuffer(0) is always the
+    // current writable back buffer; buffers with index > 0 are read-only.
+    ID3D11RenderTargetView* bbRtv_ = nullptr;
+    ID3D11Texture2D* bbForRtv_ = nullptr;
     D3D11_TEXTURE2D_DESC fullDesc_ = {};
     D3D11_TEXTURE2D_DESC halfDesc_ = {};
 
@@ -167,7 +166,6 @@ private:
     uint64_t lutGen_ = 0;
     float peakNits_ = 1000.0f;
     unsigned long long lastPresentTime_ = 0;
-    UINT lastBbIndex_ = ~0u;
 
     unsigned frame_ = 0;
     bool imguiInited_ = false;
@@ -182,10 +180,8 @@ private:
 void D3D11Renderer::OnPreResize(IDXGISwapChain*)
 {
     std::lock_guard<std::recursive_mutex> lk(g_mutex);
-    for (int i = 0; i < kMaxBuffers; ++i) {
-        ReleaseIf(bbRtv_[i]);
-        bbForRtv_[i] = nullptr;
-    }
+    ReleaseIf(bbRtv_);
+    bbForRtv_ = nullptr;
     if (ctx_) {
         ctx_->OMSetRenderTargets(0, nullptr, nullptr);
         ctx_->Flush();
@@ -219,10 +215,8 @@ void D3D11Renderer::DestroyAll()
         ReleaseIf(bloomRtv_[i]);
         ReleaseIf(bloomTex_[i]);
     }
-    for (int i = 0; i < kMaxBuffers; ++i) {
-        ReleaseIf(bbRtv_[i]);
-        bbForRtv_[i] = nullptr;
-    }
+    ReleaseIf(bbRtv_);
+    bbForRtv_ = nullptr;
     memset(&fullDesc_, 0, sizeof(fullDesc_));
     memset(&halfDesc_, 0, sizeof(halfDesc_));
     ReleaseIf(vs_);
@@ -377,10 +371,8 @@ bool D3D11Renderer::EnsureTextures(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC
         ReleaseIf(bloomRtv_[i]);
         ReleaseIf(bloomTex_[i]);
     }
-    for (int i = 0; i < kMaxBuffers; ++i) {
-        ReleaseIf(bbRtv_[i]);
-        bbForRtv_[i] = nullptr;
-    }
+    ReleaseIf(bbRtv_);
+    bbForRtv_ = nullptr;
 
     D3D11_TEXTURE2D_DESC d = *bd;
     d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -677,22 +669,10 @@ void D3D11Renderer::OnPresent(IDXGISwapChain* swapChain)
         }
     }
 
-    // Flip-model swap chains rotate between 2-4 back buffers. GetBuffer(0) is
-    // not necessarily the buffer the application just rendered into, so ask
-    // DXGI for the current index and keep an RTV per index.
-    UINT bbIndex = 0;
-    {
-        IDXGISwapChain3* sc3 = nullptr;
-        if (SUCCEEDED(swapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3))) && sc3) {
-            bbIndex = sc3->GetCurrentBackBufferIndex();
-            sc3->Release();
-        }
-    }
-    if (bbIndex >= static_cast<UINT>(kMaxBuffers))
-        bbIndex = 0;
-
+    // On D3D11 (including flip-model swap chains), buffer 0 is always the
+    // current writable back buffer.
     ID3D11Texture2D* bb = nullptr;
-    HRESULT hr = swapChain->GetBuffer(bbIndex, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb));
+    HRESULT hr = swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb));
     if (SUCCEEDED(hr) && bb) {
         D3D11_TEXTURE2D_DESC bd = {};
         bb->GetDesc(&bd);
@@ -702,25 +682,24 @@ void D3D11Renderer::OnPresent(IDXGISwapChain* swapChain)
             GetSystemTimePreciseAsFileTime(&ft);
             const unsigned long long now =
                 (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-            if (bbIndex == lastBbIndex_ && now - lastPresentTime_ < 10000ULL) {
+            if (now - lastPresentTime_ < 10000ULL) {
                 bb->Release();
                 ctx->Release();
                 dev->Release();
                 return;
             }
             lastPresentTime_ = now;
-            lastBbIndex_ = bbIndex;
         }
 
-        if (bbForRtv_[bbIndex] != bb) {
-            ReleaseIf(bbRtv_[bbIndex]);
-            bbForRtv_[bbIndex] = nullptr;
-            if (SUCCEEDED(dev->CreateRenderTargetView(bb, nullptr, &bbRtv_[bbIndex])))
-                bbForRtv_[bbIndex] = bb;
+        if (bbForRtv_ != bb) {
+            ReleaseIf(bbRtv_);
+            bbForRtv_ = nullptr;
+            if (SUCCEEDED(dev->CreateRenderTargetView(bb, nullptr, &bbRtv_)))
+                bbForRtv_ = bb;
         }
 
         if (wantFilter && bd.SampleDesc.Count == 1 && EnsureStatic(dev) && EnsureTextures(dev, &bd) &&
-            bbRtv_[bbIndex]) {
+            bbRtv_) {
             if (!g_guardArmed) {
                 settings::SetInt("FilterGuard", 1);
                 g_guardArmed = true;
@@ -733,7 +712,7 @@ void D3D11Renderer::OnPresent(IDXGISwapChain* swapChain)
                 ctx->End(timestampStart_);
             }
             ctx->CopyResource(srcTex_, bb);
-            DrawPasses(ctx, swapChain, bbRtv_[bbIndex], bd);
+            DrawPasses(ctx, swapChain, bbRtv_, bd);
             if (timing) {
                 ctx->End(timestampEnd_);
                 ctx->End(timestampDisjoint_);
@@ -757,13 +736,13 @@ void D3D11Renderer::OnPresent(IDXGISwapChain* swapChain)
     }
 
     // Menu overlay (drawn above the filtered frame, before the real Present).
-    if (wantMenu && bbRtv_[bbIndex]) {
+    if (wantMenu && bbRtv_) {
         // Bind the current back buffer explicitly so the menu renders even when
         // filters are disabled or the game unbound its RTVs before Present.
         ID3D11RenderTargetView* savedRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
         ID3D11DepthStencilView* savedDsv = nullptr;
         ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRtvs, &savedDsv);
-        ctx->OMSetRenderTargets(1, &bbRtv_[bbIndex], nullptr);
+        ctx->OMSetRenderTargets(1, &bbRtv_, nullptr);
 
         // OptiScaler owns its own ImGui context on this thread; switch to ours
         // and restore theirs afterwards.
