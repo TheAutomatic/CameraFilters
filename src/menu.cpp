@@ -29,7 +29,8 @@
 
 // ImGui 1.9x intentionally comments this declaration out (it drags <windows.h>
 // into the header), so forward declare it here.
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandlerEx(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                                               ImGuiIO& io);
 
 namespace cfx {
 
@@ -45,6 +46,10 @@ bool g_initialized = false;
 bool g_open = false;
 bool g_standaloneEnabled = true;
 ImGuiContext* g_ctx = nullptr;
+ImGuiIO* g_io = nullptr;
+std::mutex g_inputMutex;
+std::atomic<bool> g_wantCaptureMouse{ false };
+std::atomic<bool> g_wantCaptureKeyboard{ false };
 RenderApi g_activeBackend = RenderApi::None;
 void* g_backendOwner = nullptr;
 void (*g_backendShutdown)(void*) = nullptr;
@@ -184,26 +189,24 @@ void SetupFonts()
 // ---------------------------------------------------------------------------
 LRESULT CALLBACK MenuWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    ImGuiContext* prevCtx = ImGui::GetCurrentContext();
-    if (g_initialized) {
-        // OptiScaler also owns an ImGui context on this thread; make ours
-        // current before touching it.
-        if (g_ctx)
-            ImGui::SetCurrentContext(g_ctx);
-        ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
+    bool initialized = false;
+    {
+        std::lock_guard<std::mutex> lk(g_inputMutex);
+        if (g_initialized && g_io) {
+            initialized = true;
+            // Use WndProcHandlerEx so the window thread never mutates the
+            // process-wide GImGui pointer while the render thread is drawing.
+            ImGui_ImplWin32_WndProcHandlerEx(hWnd, msg, wParam, lParam, *g_io);
+        }
     }
-    if (g_initialized && g_open) {
-        ImGuiIO& io = ImGui::GetIO();
+    if (initialized && g_open) {
         const bool isMouse = msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST;
         const bool isKey = msg >= WM_KEYFIRST && msg <= WM_KEYLAST;
-        if ((isMouse && io.WantCaptureMouse) || (isKey && io.WantCaptureKeyboard)) {
-            if (g_ctx)
-                ImGui::SetCurrentContext(prevCtx);
+        if ((isMouse && g_wantCaptureMouse.load(std::memory_order_relaxed)) ||
+            (isKey && g_wantCaptureKeyboard.load(std::memory_order_relaxed))) {
             return 0;
         }
     }
-    if (g_ctx)
-        ImGui::SetCurrentContext(prevCtx);
     return g_origWndProc ? CallWindowProcW(g_origWndProc, hWnd, msg, wParam, lParam)
                          : DefWindowProcW(hWnd, msg, wParam, lParam);
 }
@@ -596,6 +599,7 @@ void Init(void* window)
 
     IMGUI_CHECKVERSION();
     g_ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(g_ctx);
     ImGui::StyleColorsDark();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr; // no imgui.ini clutter in the game folder
@@ -606,13 +610,20 @@ void Init(void* window)
 
     if (!ImGui_ImplWin32_Init(g_hwnd)) {
         logg::Write("menu: ImGui_ImplWin32_Init FAILED (hwnd=%p)", g_hwnd);
+        ImGui::DestroyContext(g_ctx);
+        g_ctx = nullptr;
+        g_io = nullptr;
         ImGui::SetCurrentContext(prevCtx);
         return;
     }
 
+    {
+        std::lock_guard<std::mutex> lk(g_inputMutex);
+        g_io = &io;
+        g_initialized = true;
+    }
     g_origWndProc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MenuWndProc)));
-    g_initialized = true;
     logg::Write("menu: initialized (hwnd=%p, wndproc hook installed)", g_hwnd);
 
     // Settings are already loaded by the install worker before hooks/renderers
@@ -756,8 +767,13 @@ void NewFrame()
     default:
         break;
     }
-    ImGui_ImplWin32_NewFrame();
-    ImGui::NewFrame();
+    {
+        std::lock_guard<std::mutex> lk(g_inputMutex);
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+        g_wantCaptureMouse.store(ImGui::GetIO().WantCaptureMouse, std::memory_order_relaxed);
+        g_wantCaptureKeyboard.store(ImGui::GetIO().WantCaptureKeyboard, std::memory_order_relaxed);
+    }
 
     if (g_open)
         DrawMenu();
