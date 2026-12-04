@@ -1070,10 +1070,12 @@ VKAPI_ATTR VkResult VKAPI_CALL MyVkCreateSwapchainKHR(VkDevice device, const VkS
 
     if (r == VK_SUCCESS && pSwapchain && *pSwapchain) {
         std::lock_guard<std::mutex> lk(g_mutex);
-        g_vk.swapchain = *pSwapchain;
-        g_vk.swapchainFormat = pCreateInfo->imageFormat;
-        g_vk.swapchainColorSpace = pCreateInfo->imageColorSpace;
-        g_vk.swapchainExtent = pCreateInfo->imageExtent;
+        if (device == g_vk.device) {
+            g_vk.swapchain = *pSwapchain;
+            g_vk.swapchainFormat = pCreateInfo->imageFormat;
+            g_vk.swapchainColorSpace = pCreateInfo->imageColorSpace;
+            g_vk.swapchainExtent = pCreateInfo->imageExtent;
+        }
     }
     return r;
 }
