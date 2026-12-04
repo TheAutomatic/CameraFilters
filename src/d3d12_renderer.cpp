@@ -152,18 +152,20 @@ private:
     void DestroyAll();
 
     // Descriptor heap layout:
-    // SRV: 0..3 back buffers, 4 rt1, 5 bloom0, 6 bloom1, 7 unused,
-    //      8 LUT 3D (white 3D until a LUT is loaded), 9 unused, 10..15 ImGui.
-    // RTV: 0..3 back buffers, 4 rt1, 5 bloom0, 6 bloom1.
-    static constexpr int kMaxBuffers = 4;
-    static constexpr UINT kSrvRt1 = 4;
-    static constexpr UINT kSrvBloom0 = 5;
-    static constexpr UINT kSrvBloom1 = 6;
-    static constexpr UINT kSrvLut = 8;
-    static constexpr UINT kSrvImGuiFirst = 10;
-    static constexpr UINT kRtvRt1 = 4;
-    static constexpr UINT kRtvBloom0 = 5;
-    static constexpr UINT kRtvBloom1 = 6;
+    // SRV: 0..15 back buffers, 16 rt1, 17 bloom0, 18 bloom1, 19 LUT 3D,
+    //      20..47 ImGui (recycled via free list).
+    // RTV: 0..15 back buffers, 16 rt1, 17 bloom0, 18 bloom1.
+    static constexpr int kMaxBuffers = 16;
+    static constexpr UINT kSrvRt1 = 16;
+    static constexpr UINT kSrvBloom0 = 17;
+    static constexpr UINT kSrvBloom1 = 18;
+    static constexpr UINT kSrvLut = 19;
+    static constexpr UINT kSrvImGuiFirst = 20;
+    static constexpr UINT kSrvHeapSize = 48;
+    static constexpr UINT kRtvRt1 = 16;
+    static constexpr UINT kRtvBloom0 = 17;
+    static constexpr UINT kRtvBloom1 = 18;
+    static constexpr UINT kRtvHeapSize = 20;
 
     ID3D12Device* dev_ = nullptr;
     ID3D12CommandQueue* queue_ = nullptr;
@@ -247,22 +249,27 @@ private:
     bool imguiInited_ = false;
     bool ready_ = false;
     bool failed_ = false;
-    int imguiSrvIndex_ = static_cast<int>(kSrvImGuiFirst);
+    UINT imguiSrvIndex_ = kSrvImGuiFirst;
+    std::vector<UINT> imguiSrvFree_;
 
     static void SrvAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
     {
         D3D12Renderer* self = static_cast<D3D12Renderer*>(info->UserData);
         *cpu = {};
         *gpu = {};
-        if (!self || !self->srvHeap_ || self->imguiSrvIndex_ >= 16)
+        if (!self || !self->srvHeap_)
             return;
-        D3D12_CPU_DESCRIPTOR_HANDLE base = {};
-        D3D12_GPU_DESCRIPTOR_HANDLE gbase = {};
-        self->srvHeap_->GetCPUDescriptorHandleForHeapStart(&base);
-        self->srvHeap_->GetGPUDescriptorHandleForHeapStart(&gbase);
-        const UINT i = self->imguiSrvIndex_++;
-        *cpu = { base.ptr + i * static_cast<UINT64>(self->srvInc_) };
-        *gpu = { gbase.ptr + i * static_cast<UINT64>(self->srvInc_) };
+        UINT i = 0;
+        if (!self->imguiSrvFree_.empty()) {
+            i = self->imguiSrvFree_.back();
+            self->imguiSrvFree_.pop_back();
+        } else if (self->imguiSrvIndex_ < kSrvHeapSize) {
+            i = self->imguiSrvIndex_++;
+        } else {
+            return;
+        }
+        *cpu = self->SrvCpu(i);
+        *gpu = self->SrvGpu(i);
     }
     static void ShutdownImGuiCb(void* p)
     {
@@ -270,7 +277,18 @@ private:
             static_cast<D3D12Renderer*>(p)->ShutdownImGui();
     }
     void ShutdownImGui();
-    static void SrvFree(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE) {}
+    static void SrvFree(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12_GPU_DESCRIPTOR_HANDLE)
+    {
+        D3D12Renderer* self = static_cast<D3D12Renderer*>(info->UserData);
+        if (!self || !self->srvHeap_ || !self->srvInc_ || cpu.ptr < self->srvCpuBase_.ptr)
+            return;
+        const UINT64 offset = cpu.ptr - self->srvCpuBase_.ptr;
+        if (offset % self->srvInc_ != 0)
+            return;
+        const UINT idx = static_cast<UINT>(offset / self->srvInc_);
+        if (idx >= kSrvImGuiFirst && idx < kSrvHeapSize)
+            self->imguiSrvFree_.push_back(idx);
+    }
 };
 
 void D3D12Renderer::WaitGpuIdle()
@@ -292,7 +310,8 @@ void D3D12Renderer::ShutdownImGui()
     ImGui_ImplDX12_Shutdown();
     ImGui::SetCurrentContext(prevCtx);
     imguiInited_ = false;
-    imguiSrvIndex_ = static_cast<int>(kSrvImGuiFirst);
+    imguiSrvIndex_ = kSrvImGuiFirst;
+    imguiSrvFree_.clear();
     menu::ReleaseRendererBackend(this);
 }
 
@@ -578,14 +597,14 @@ bool D3D12Renderer::EnsurePipeline(ID3D12Device* dev, DXGI_FORMAT fmt, UINT w, U
 
     D3D12_DESCRIPTOR_HEAP_DESC rtvDesc = {};
     rtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rtvDesc.NumDescriptors = 8;
+    rtvDesc.NumDescriptors = kRtvHeapSize;
     rtvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     HRESULT hh = dev->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvHeap_));
     if (FAILED(hh))
         return fail("RTV heap", hh);
     D3D12_DESCRIPTOR_HEAP_DESC srvDesc = {};
     srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    srvDesc.NumDescriptors = 16;
+    srvDesc.NumDescriptors = kSrvHeapSize;
     srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     hh = dev->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap_));
     if (FAILED(hh))
@@ -596,7 +615,8 @@ bool D3D12Renderer::EnsurePipeline(ID3D12Device* dev, DXGI_FORMAT fmt, UINT w, U
     srvHeap_->GetCPUDescriptorHandleForHeapStart(&srvCpuBase_);
     srvHeap_->GetGPUDescriptorHandleForHeapStart(&srvGpuBase_);
     rtvHeap_->GetCPUDescriptorHandleForHeapStart(&rtvCpuBase_);
-    imguiSrvIndex_ = static_cast<int>(kSrvImGuiFirst);
+    imguiSrvIndex_ = kSrvImGuiFirst;
+    imguiSrvFree_.clear();
 
     rt1_ = CreateRenderTarget(dev, w, h, fmt);
     bloom0_ = CreateRenderTarget(dev, w > 1 ? w / 2 : 1, h > 1 ? h / 2 : 1, fmt);
@@ -929,8 +949,10 @@ void D3D12Renderer::OnPresent(IDXGISwapChain* swapChain)
             sc3->Release();
         }
     }
-    if (bbIndex >= static_cast<UINT>(kMaxBuffers))
-        bbIndex = 0;
+    if (bbIndex >= static_cast<UINT>(kMaxBuffers)) {
+        dev->Release();
+        return;
+    }
 
     ID3D12Resource* bb = nullptr;
     if (FAILED(swapChain->GetBuffer(bbIndex, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bb))) || !bb) {
