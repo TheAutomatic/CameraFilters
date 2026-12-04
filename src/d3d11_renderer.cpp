@@ -761,6 +761,12 @@ void D3D11Renderer::OnPresent(IDXGISwapChain* swapChain)
         ReleaseIf(savedDsv);
     }
 
+    // Release the back-buffer RTV after each frame so we never hold a
+    // reference to the swap chain's back buffer across frames (allows DXGI
+    // swap chain teardown and recreation without E_ACCESSDENIED).
+    ReleaseIf(bbRtv_);
+    bbForRtv_ = nullptr;
+
     ctx->Release();
     dev->Release();
 }
