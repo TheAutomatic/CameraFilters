@@ -503,7 +503,8 @@ void CheckboxRow(const char* label, bool* value, const char* key, bool defaultVa
 void ColorRow(const char* label, float* rgba, const char* keyR, const char* keyG, const char* keyB,
               float defR, float defG, float defB, const char* help)
 {
-    if (g_api->ColorEdit && g_api->ColorEdit(label, rgba, false)) {
+    if (g_api->ColorEdit) {
+        g_api->ColorEdit(label, rgba, false);
         if (g_api->ItemDeactivatedAfterEdit && g_api->ItemDeactivatedAfterEdit()) {
             settings::SetFloat(keyR, rgba[0]);
             settings::SetFloat(keyG, rgba[1]);
@@ -856,14 +857,17 @@ void DrawLutSection()
 {
     Section(i18n::Tr(Key::LutSection));
 
-    bool edited = false;
-    if (g_api->InputText)
-        edited = g_api->InputText(i18n::Tr(Key::LutPath), g_settings.lutPath, sizeof(g_settings.lutPath));
+    bool lutDeactivated = false;
+    if (g_api->InputText) {
+        g_api->InputText(i18n::Tr(Key::LutPath), g_settings.lutPath, sizeof(g_settings.lutPath));
+        lutDeactivated = g_api->ItemDeactivatedAfterEdit && g_api->ItemDeactivatedAfterEdit();
+    }
     if (g_api->SameLine)
         g_api->SameLine();
     if (g_api->Button && g_api->Button(i18n::Tr3("Reset##LutPath", "重置##LutPath", "リセット##LutPath"))) {
         g_settings.lutPath[0] = '\0';
         ReloadLut();
+        lutDeactivated = false;
     }
     if (g_api->SameLine)
         g_api->SameLine();
@@ -871,7 +875,7 @@ void DrawLutSection()
                          "3D .cube LUT 路径。输入框失焦时重新加载；重置按钮会清空。",
                          "3D .cube LUT のパス。フォーカスを外すと再読み込みし、リセットでクリアします。"));
     // Apply once the text field loses focus, not on every keystroke.
-    if (edited && g_api->ItemDeactivatedAfterEdit && g_api->ItemDeactivatedAfterEdit())
+    if (lutDeactivated)
         ReloadLut();
 
     if (g_api->Button && g_api->Button(i18n::Tr(Key::LutReload)))
