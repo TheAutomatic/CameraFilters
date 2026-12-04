@@ -59,6 +59,7 @@ void* g_origVkGetInstanceProcAddr = nullptr;
 void* g_origVkGetDeviceProcAddr = nullptr;
 void* g_origVkCreateDevice = nullptr;
 void* g_origVkGetDeviceQueue = nullptr;
+void* g_origVkGetDeviceQueue2 = nullptr;
 void* g_origVkQueuePresentKHR = nullptr;
 void* g_origVkCreateWin32SurfaceKHR = nullptr;
 void* g_origVkCreateSwapchainKHR = nullptr;
@@ -138,6 +139,7 @@ VKAPI_ATTR VkResult VKAPI_CALL MyVkCreateWin32SurfaceKHR(VkInstance, const VkWin
 VKAPI_ATTR VkResult VKAPI_CALL MyVkCreateSwapchainKHR(VkDevice, const VkSwapchainCreateInfoKHR*,
                                                       const VkAllocationCallbacks*, VkSwapchainKHR*);
 VKAPI_ATTR void VKAPI_CALL MyVkGetDeviceQueue(VkDevice, uint32_t, uint32_t, VkQueue*);
+VKAPI_ATTR void VKAPI_CALL MyVkGetDeviceQueue2(VkDevice, const VkDeviceQueueInfo2*, VkQueue*);
 VKAPI_ATTR VkResult VKAPI_CALL MyVkQueuePresentKHR(VkQueue, const VkPresentInfoKHR*);
 
 // ---------------------------------------------------------------------------
@@ -223,11 +225,12 @@ HRESULT STDMETHODCALLTYPE PresentHook(IDXGISwapChain* This, UINT SyncInterval, U
         static std::atomic<bool> logged{ false };
         if (!logged.exchange(true))
             logg::Write("first Present intercepted (DXGI swapchain=%p)", This);
-        menu::PollHotkey();
-        opti_menu::Tick();
         render::Renderer* r = GetRendererFor(This);
-        if (r)
+        if (r) {
+            menu::PollHotkey();
+            opti_menu::Tick();
             r->OnPresent(This);
+        }
     }
 
     auto fn = reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT)>(g_origPresentFn);
@@ -246,11 +249,12 @@ HRESULT STDMETHODCALLTYPE Present1Hook(void* This, UINT SyncInterval, UINT Prese
         static std::atomic<bool> logged{ false };
         if (!logged.exchange(true))
             logg::Write("first Present1 intercepted (DXGI swapchain=%p)", This);
-        menu::PollHotkey();
-        opti_menu::Tick();
         render::Renderer* r = GetRendererFor(sc);
-        if (r)
+        if (r) {
+            menu::PollHotkey();
+            opti_menu::Tick();
             r->OnPresent(sc);
+        }
     }
 
     auto fn = reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(void*, UINT, UINT, const void*)>(g_origPresent1Fn);
@@ -907,6 +911,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL MyVkGetDeviceProcAddr(VkDevice device, 
         if (ours != VK_NULL_HANDLE && device == ours) {
             if (strcmp(pName, "vkGetDeviceQueue") == 0)
                 return reinterpret_cast<PFN_vkVoidFunction>(&MyVkGetDeviceQueue);
+            if (strcmp(pName, "vkGetDeviceQueue2") == 0)
+                return reinterpret_cast<PFN_vkVoidFunction>(&MyVkGetDeviceQueue2);
             if (strcmp(pName, "vkCreateSwapchainKHR") == 0) {
                 PFN_vkVoidFunction real = result;
                 std::lock_guard<std::mutex> lk(g_mutex);
@@ -939,6 +945,22 @@ VKAPI_ATTR void VKAPI_CALL MyVkGetDeviceQueue(VkDevice device, uint32_t queueFam
         std::lock_guard<std::mutex> lk(g_mutex);
         g_vkQueueFamilies[*pQueue] = queueFamilyIndex;
         if (device == g_vk.device && queueFamilyIndex == g_vk.graphicsQueueFamily &&
+            g_vk.graphicsQueue == VK_NULL_HANDLE)
+            g_vk.graphicsQueue = *pQueue;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL MyVkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue)
+{
+    auto fn = reinterpret_cast<PFN_vkGetDeviceQueue2>(g_origVkGetDeviceQueue2);
+    if (!fn)
+        fn = reinterpret_cast<PFN_vkGetDeviceQueue2>(ResolveVkFunction("vkGetDeviceQueue2"));
+    if (fn)
+        fn(device, pQueueInfo, pQueue);
+    if (pQueueInfo && pQueue && *pQueue) {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_vkQueueFamilies[*pQueue] = pQueueInfo->queueFamilyIndex;
+        if (device == g_vk.device && pQueueInfo->queueFamilyIndex == g_vk.graphicsQueueFamily &&
             g_vk.graphicsQueue == VK_NULL_HANDLE)
             g_vk.graphicsQueue = *pQueue;
     }
@@ -1039,8 +1061,12 @@ VKAPI_ATTR VkResult VKAPI_CALL MyVkCreateSwapchainKHR(VkDevice device, const VkS
     info.imageUsage |= extra;
 
     VkResult r = fn(device, &info, pAllocator, pSwapchain);
-    if (r != VK_SUCCESS && info.imageUsage != pCreateInfo->imageUsage)
-        r = fn(device, pCreateInfo, pAllocator, pSwapchain);
+    if (r != VK_SUCCESS && info.imageUsage != pCreateInfo->imageUsage) {
+        // The failed call may have retired oldSwapchain; clear it on retry.
+        VkSwapchainCreateInfoKHR retryInfo = *pCreateInfo;
+        retryInfo.oldSwapchain = VK_NULL_HANDLE;
+        r = fn(device, &retryInfo, pAllocator, pSwapchain);
+    }
 
     if (r == VK_SUCCESS && pSwapchain && *pSwapchain) {
         std::lock_guard<std::mutex> lk(g_mutex);
@@ -1303,6 +1329,14 @@ InlineTarget g_inlineTargets[] = {
       &g_origVkGetInstanceProcAddr },
     { L"vulkan-1.dll", "vkGetDeviceProcAddr", reinterpret_cast<void*>(&MyVkGetDeviceProcAddr),
       &g_origVkGetDeviceProcAddr },
+    { L"vulkan-1.dll", "vkCreateDevice", reinterpret_cast<void*>(&MyVkCreateDevice), &g_origVkCreateDevice },
+    { L"vulkan-1.dll", "vkGetDeviceQueue", reinterpret_cast<void*>(&MyVkGetDeviceQueue), &g_origVkGetDeviceQueue },
+    { L"vulkan-1.dll", "vkGetDeviceQueue2", reinterpret_cast<void*>(&MyVkGetDeviceQueue2), &g_origVkGetDeviceQueue2 },
+    { L"vulkan-1.dll", "vkCreateWin32SurfaceKHR", reinterpret_cast<void*>(&MyVkCreateWin32SurfaceKHR),
+      &g_origVkCreateWin32SurfaceKHR },
+    { L"vulkan-1.dll", "vkCreateSwapchainKHR", reinterpret_cast<void*>(&MyVkCreateSwapchainKHR),
+      &g_origVkCreateSwapchainKHR },
+    { L"vulkan-1.dll", "vkQueuePresentKHR", reinterpret_cast<void*>(&MyVkQueuePresentKHR), &g_origVkQueuePresentKHR },
 };
 
 void InlineHookOne(InlineTarget& t, bool allowLoad)
@@ -1462,12 +1496,8 @@ bool Install(bool allowLoadModules)
         g_installed = true;
     }
 
-    // Inline hooks on everything already loaded (dxgi always is; the rest get
-    // hooked here only outside DllMain, otherwise from DllHookWorker when
-    // OnDllNotification signals they loaded).
-    EnsureInlineHooks(allowLoadModules);
-    logg::Write("hooks: inline hook layer installed");
-
+    // Register the loader notification BEFORE scanning already-loaded modules
+    // so a DLL loaded concurrently during Install() cannot slip through.
     g_dllHookEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (g_dllHookEvent) {
         HANDLE worker = CreateThread(nullptr, 0, &DllHookWorker, nullptr, 0, nullptr);
@@ -1475,7 +1505,6 @@ bool Install(bool allowLoadModules)
             CloseHandle(worker);
     }
 
-    // Register the loader watch WITHOUT holding g_mutex.
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (ntdll) {
         auto reg = reinterpret_cast<CFX_NTSTATUS(NTAPI*)(ULONG, CFX_PLDR_DLL_NOTIFICATION_FUNCTION, PVOID, PVOID*)>(
@@ -1487,6 +1516,12 @@ bool Install(bool allowLoadModules)
             logg::Write("LdrRegisterDllNotification NOT FOUND");
         }
     }
+
+    // Inline hooks on everything already loaded (dxgi always is; the rest get
+    // hooked here only outside DllMain, otherwise from DllHookWorker when
+    // OnDllNotification signals they loaded).
+    EnsureInlineHooks(allowLoadModules);
+    logg::Write("hooks: inline hook layer installed");
     return true;
 }
 
