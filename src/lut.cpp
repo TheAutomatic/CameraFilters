@@ -145,63 +145,92 @@ bool LoadLutFromFile(const char* utf8Path, char* errOut, size_t errSize)
     std::vector<float> data;
     int size = 0;
     bool sawSize = false;
+    bool overflow = false;
     float domMin[3] = { 0.0f, 0.0f, 0.0f };
     float domMax[3] = { 1.0f, 1.0f, 1.0f };
+    constexpr int kMaxLutSize = 65;
+    size_t maxFloats = static_cast<size_t>(kMaxLutSize) * kMaxLutSize * kMaxLutSize * 3;
     char line[512];
-    while (fgets(line, sizeof(line), f)) {
-        const char* s = SkipWs(line);
-        if (!*s || *s == '\n' || *s == '\r' || *s == '#')
-            continue;
-        if (StartsWithCI(s, "LUT_3D_SIZE")) {
-            size = atoi(s + 11);
-            sawSize = true;
-            if (size >= 2 && size <= 256)
-                data.reserve(static_cast<size_t>(size) * size * size * 3);
-            continue;
-        }
-        if (StartsWithCI(s, "LUT_1D_SIZE")) {
-            fclose(f);
-            if (errOut && errSize)
-                snprintf(errOut, errSize, "1D LUTs are not supported, use a 3D .cube file");
-            return false;
-        }
-        if (StartsWithCI(s, "DOMAIN_MIN")) {
-            float a = 0, b = 0, c = 0;
-            if (ParseFloat3C(s + 10, a, b, c)) {
-                domMin[0] = a;
-                domMin[1] = b;
-                domMin[2] = c;
+    bool firstLine = true;
+    try {
+        while (fgets(line, sizeof(line), f)) {
+            const char* p = line;
+            if (firstLine) {
+                firstLine = false;
+                if (static_cast<unsigned char>(p[0]) == 0xEF && static_cast<unsigned char>(p[1]) == 0xBB &&
+                    static_cast<unsigned char>(p[2]) == 0xBF)
+                    p += 3;
             }
-            continue;
-        }
-        if (StartsWithCI(s, "DOMAIN_MAX")) {
-            float a = 1, b = 1, c = 1;
-            if (ParseFloat3C(s + 10, a, b, c)) {
-                domMax[0] = a;
-                domMax[1] = b;
-                domMax[2] = c;
+            const char* s = SkipWs(p);
+            if (!*s || *s == '\n' || *s == '\r' || *s == '#')
+                continue;
+            if (StartsWithCI(s, "LUT_3D_SIZE")) {
+                size = atoi(s + 11);
+                sawSize = true;
+                if (size >= 2 && size <= kMaxLutSize) {
+                    maxFloats = static_cast<size_t>(size) * size * size * 3;
+                    data.reserve(maxFloats);
+                }
+                continue;
             }
-            continue;
+            if (StartsWithCI(s, "LUT_1D_SIZE")) {
+                fclose(f);
+                if (errOut && errSize)
+                    snprintf(errOut, errSize, "1D LUTs are not supported, use a 3D .cube file");
+                return false;
+            }
+            if (StartsWithCI(s, "DOMAIN_MIN")) {
+                float a = 0, b = 0, c = 0;
+                if (ParseFloat3C(s + 10, a, b, c)) {
+                    domMin[0] = a;
+                    domMin[1] = b;
+                    domMin[2] = c;
+                }
+                continue;
+            }
+            if (StartsWithCI(s, "DOMAIN_MAX")) {
+                float a = 1, b = 1, c = 1;
+                if (ParseFloat3C(s + 10, a, b, c)) {
+                    domMax[0] = a;
+                    domMax[1] = b;
+                    domMax[2] = c;
+                }
+                continue;
+            }
+            if (StartsWithCI(s, "TITLE"))
+                continue;
+            float r = 0, g = 0, b = 0;
+            if (ParseFloat3C(s, r, g, b)) {
+                if (data.size() + 3 > maxFloats) {
+                    overflow = true;
+                    break;
+                }
+                data.push_back(r);
+                data.push_back(g);
+                data.push_back(b);
+            }
         }
-        if (StartsWithCI(s, "TITLE"))
-            continue;
-        float r = 0, g = 0, b = 0;
-        if (ParseFloat3C(s, r, g, b)) {
-            data.push_back(r);
-            data.push_back(g);
-            data.push_back(b);
-        }
+    } catch (const std::bad_alloc&) {
+        fclose(f);
+        if (errOut && errSize)
+            snprintf(errOut, errSize, "out of memory loading LUT");
+        return false;
     }
     fclose(f);
 
-    if (!sawSize || size < 2 || size > 256) {
+    if (!sawSize || size < 2 || size > kMaxLutSize) {
         if (errOut && errSize)
-            snprintf(errOut, errSize, "missing or invalid LUT_3D_SIZE (2..256 supported)");
+            snprintf(errOut, errSize, "missing or invalid LUT_3D_SIZE (2..%d supported)", kMaxLutSize);
         return false;
     }
-    if (static_cast<long long>(data.size()) != static_cast<long long>(size) * size * size * 3) {
+    if (overflow || static_cast<long long>(data.size()) != static_cast<long long>(size) * size * size * 3) {
         if (errOut && errSize)
             snprintf(errOut, errSize, "data point count does not match LUT_3D_SIZE");
+        return false;
+    }
+    if (domMax[0] <= domMin[0] + 1e-5f || domMax[1] <= domMin[1] + 1e-5f || domMax[2] <= domMin[2] + 1e-5f) {
+        if (errOut && errSize)
+            snprintf(errOut, errSize, "invalid DOMAIN_MIN / DOMAIN_MAX range");
         return false;
     }
 
