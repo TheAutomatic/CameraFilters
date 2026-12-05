@@ -1477,7 +1477,7 @@ void VkRenderer::Destroy()
     std::lock_guard<std::recursive_mutex> lk(g_mutex);
     if (!device_ || !vk.DestroyImage)
         return;
-    if (vk.DeviceWaitIdle)
+    if (ready_ && vk.DeviceWaitIdle)
         vk.DeviceWaitIdle(device_);
     WaitAllSlots();
     ShutdownImGui();
