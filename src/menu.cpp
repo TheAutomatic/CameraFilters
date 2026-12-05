@@ -472,10 +472,10 @@ void DrawMenu()
 
     // LUT -------------------------------------------------------------------------
     if (ImGui::CollapsingHeader(i18n::Tr(Key::LutSection), ImGuiTreeNodeFlags_DefaultOpen)) {
-        bool edited = ImGui::InputText(i18n::Tr(Key::LutPath), g_settings.lutPath, sizeof(g_settings.lutPath));
+        ImGui::InputText(i18n::Tr(Key::LutPath), g_settings.lutPath, sizeof(g_settings.lutPath));
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", i18n::Tr(Key::LutTooltip));
-        if (edited && ImGui::IsItemDeactivatedAfterEdit())
+        if (ImGui::IsItemDeactivatedAfterEdit())
             ReloadLut();
         if (ImGui::Button(i18n::Tr(Key::LutReload)))
             ReloadLut();

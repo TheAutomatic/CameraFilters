@@ -167,10 +167,14 @@ bool LoadLutFromFile(const char* utf8Path, char* errOut, size_t errSize)
             if (StartsWithCI(s, "LUT_3D_SIZE")) {
                 size = atoi(s + 11);
                 sawSize = true;
-                if (size >= 2 && size <= kMaxLutSize) {
-                    maxFloats = static_cast<size_t>(size) * size * size * 3;
-                    data.reserve(maxFloats);
+                if (size < 2 || size > kMaxLutSize) {
+                    fclose(f);
+                    if (errOut && errSize)
+                        snprintf(errOut, errSize, "missing or invalid LUT_3D_SIZE (2..%d supported)", kMaxLutSize);
+                    return false;
                 }
+                maxFloats = static_cast<size_t>(size) * size * size * 3;
+                data.reserve(maxFloats);
                 continue;
             }
             if (StartsWithCI(s, "LUT_1D_SIZE")) {
@@ -242,7 +246,14 @@ bool LoadLutFromFile(const char* utf8Path, char* errOut, size_t errSize)
          std::fabs(domMax[2] - 1.0f) > 1e-5f);
     if (customDomain && domMax[0] > domMin[0] + 1e-5f && domMax[1] > domMin[1] + 1e-5f &&
         domMax[2] > domMin[2] + 1e-5f) {
-        std::vector<float> resampled(data.size());
+        std::vector<float> resampled;
+        try {
+            resampled.resize(data.size());
+        } catch (const std::bad_alloc&) {
+            if (errOut && errSize)
+                snprintf(errOut, errSize, "out of memory loading LUT");
+            return false;
+        }
         const float invN = 1.0f / static_cast<float>(size - 1);
         for (int z = 0; z < size; ++z) {
             const float inB = static_cast<float>(z) * invN;
