@@ -63,6 +63,12 @@ void* g_origVkGetDeviceQueue2 = nullptr;
 void* g_origVkQueuePresentKHR = nullptr;
 void* g_origVkCreateWin32SurfaceKHR = nullptr;
 void* g_origVkCreateSwapchainKHR = nullptr;
+// Device-level proc overrides captured from vkGetDeviceProcAddr for g_vk.device.
+// Kept separate from the MinHook loader trampolines above so vkGetDeviceProcAddr
+// cannot overwrite a trampoline with the patched export (infinite recursion) or
+// break secondary VkDevices entering via the direct vulkan-1.dll export hook.
+void* g_vkDeviceCreateSwapchainKHR = nullptr;
+void* g_vkDeviceQueuePresentKHR = nullptr;
 
 // Per-instance originals replaced by GLOBAL MinHook trampolines: instead of
 // swapping object vfptrs (detected by anti-cheat), we inline-hook the code
@@ -111,7 +117,11 @@ std::unordered_map<IDXGISwapChain*, ULONGLONG> g_swapChainLastPresentMs;
 // Queue captured for each swap chain. FG's queue must be used for FG's
 // swap chain; mixing the two removes the device (WuWa 0x887A002B).
 std::unordered_map<IDXGISwapChain*, ID3D12CommandQueue*> g_d3d12Queues;
-std::unordered_map<VkQueue, uint32_t> g_vkQueueFamilies;
+struct VkQueueInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t family = UINT32_MAX;
+};
+std::unordered_map<VkQueue, VkQueueInfo> g_vkQueueInfo;
 
 // NOTE: there is deliberately NO IAT patching layer here. When OptiScaler (or
 // another hooking tool) runs alongside us, IAT patches and inline hooks on the
@@ -488,7 +498,7 @@ void CaptureD3D12SwapChain(IUnknown* pDevice, IDXGISwapChain* sc, const char* ta
             logg::Write("D3D12 secondary swap chain ignored for device/queue capture (first one kept)");
         }
         if (fromQueue && q12)
-            q12->Release(); // g_d3d12.queue is borrowed, no AddRef
+            q12->Release(); // release our QueryInterface reference
     } else if (q12) {
         q12->Release();
     }
@@ -901,6 +911,16 @@ VKAPI_ATTR VkResult VKAPI_CALL MyVkCreateDevice(VkPhysicalDevice physicalDevice,
     return r;
 }
 
+bool IsHookedVkExport(const char* name, void* fn)
+{
+    if (!fn || !name)
+        return false;
+    HMODULE mod = GetModuleHandleW(L"vulkan-1.dll");
+    if (!mod)
+        return false;
+    return reinterpret_cast<void*>(GetProcAddress(mod, name)) == fn;
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL MyVkGetDeviceProcAddr(VkDevice device, const char* pName)
 {
     auto fn = reinterpret_cast<PFN_vkGetDeviceProcAddr>(g_origVkGetDeviceProcAddr);
@@ -917,18 +937,25 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL MyVkGetDeviceProcAddr(VkDevice device, 
             if (strcmp(pName, "vkGetDeviceQueue2") == 0)
                 return reinterpret_cast<PFN_vkVoidFunction>(&MyVkGetDeviceQueue2);
             if (strcmp(pName, "vkCreateSwapchainKHR") == 0) {
-                PFN_vkVoidFunction real = result;
-                std::lock_guard<std::mutex> lk(g_mutex);
-                if (real)
-                    memcpy(&g_origVkCreateSwapchainKHR, &real, sizeof(real));
+                void* realPtr = nullptr;
+                memcpy(&realPtr, &result, sizeof(realPtr));
+                if (realPtr && realPtr != reinterpret_cast<void*>(&MyVkCreateSwapchainKHR) &&
+                    !IsHookedVkExport("vkCreateSwapchainKHR", realPtr)) {
+                    std::lock_guard<std::mutex> lk(g_mutex);
+                    g_vkDeviceCreateSwapchainKHR = realPtr;
+                }
                 return reinterpret_cast<PFN_vkVoidFunction>(&MyVkCreateSwapchainKHR);
             }
             if (strcmp(pName, "vkQueuePresentKHR") == 0) {
-                // Keep the real entry so PresentVulkan can call it.
-                PFN_vkVoidFunction real = result;
-                std::lock_guard<std::mutex> lk(g_mutex);
-                if (real)
-                    memcpy(&g_origVkQueuePresentKHR, &real, sizeof(real));
+                // Keep the device-level entry (e.g. ICD or OptiScaler wrapper)
+                // separate from the inline loader trampoline.
+                void* realPtr = nullptr;
+                memcpy(&realPtr, &result, sizeof(realPtr));
+                if (realPtr && realPtr != reinterpret_cast<void*>(&MyVkQueuePresentKHR) &&
+                    !IsHookedVkExport("vkQueuePresentKHR", realPtr)) {
+                    std::lock_guard<std::mutex> lk(g_mutex);
+                    g_vkDeviceQueuePresentKHR = realPtr;
+                }
                 return reinterpret_cast<PFN_vkVoidFunction>(&MyVkQueuePresentKHR);
             }
         }
@@ -946,7 +973,7 @@ VKAPI_ATTR void VKAPI_CALL MyVkGetDeviceQueue(VkDevice device, uint32_t queueFam
         fn(device, queueFamilyIndex, queueIndex, pQueue);
     if (pQueue && *pQueue) {
         std::lock_guard<std::mutex> lk(g_mutex);
-        g_vkQueueFamilies[*pQueue] = queueFamilyIndex;
+        g_vkQueueInfo[*pQueue] = { device, queueFamilyIndex };
         if (device == g_vk.device && queueFamilyIndex == g_vk.graphicsQueueFamily &&
             g_vk.graphicsQueue == VK_NULL_HANDLE)
             g_vk.graphicsQueue = *pQueue;
@@ -962,7 +989,7 @@ VKAPI_ATTR void VKAPI_CALL MyVkGetDeviceQueue2(VkDevice device, const VkDeviceQu
         fn(device, pQueueInfo, pQueue);
     if (pQueueInfo && pQueue && *pQueue) {
         std::lock_guard<std::mutex> lk(g_mutex);
-        g_vkQueueFamilies[*pQueue] = pQueueInfo->queueFamilyIndex;
+        g_vkQueueInfo[*pQueue] = { device, pQueueInfo->queueFamilyIndex };
         if (device == g_vk.device && pQueueInfo->queueFamilyIndex == g_vk.graphicsQueueFamily &&
             g_vk.graphicsQueue == VK_NULL_HANDLE)
             g_vk.graphicsQueue = *pQueue;
@@ -972,13 +999,36 @@ VKAPI_ATTR void VKAPI_CALL MyVkGetDeviceQueue2(VkDevice device, const VkDeviceQu
 VKAPI_ATTR VkResult VKAPI_CALL MyVkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo)
 {
     PFN_vkQueuePresentKHR original = nullptr;
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t family = UINT32_MAX;
+    VkQueue gq = VK_NULL_HANDLE;
+    HWND window = nullptr;
+    bool qFound = false;
+    VkQueueInfo qi = {};
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        memcpy(&original, &g_origVkQueuePresentKHR, sizeof(original));
+        auto it = g_vkQueueInfo.find(queue);
+        if (it != g_vkQueueInfo.end()) {
+            qFound = true;
+            qi = it->second;
+        }
+        instance = g_vk.instance;
+        phys = g_vk.physicalDevice;
+        device = g_vk.device;
+        family = g_vk.graphicsQueueFamily;
+        gq = g_vk.graphicsQueue;
+        window = g_vk.window;
+        const bool sameTrackedDevice = (device != VK_NULL_HANDLE && (!qFound || qi.device == device));
+        void* origPtr = (sameTrackedDevice && g_vkDeviceQueuePresentKHR) ? g_vkDeviceQueuePresentKHR
+                                                                         : g_origVkQueuePresentKHR;
+        memcpy(&original, &origPtr, sizeof(original));
     }
     if (!original)
         original = reinterpret_cast<PFN_vkQueuePresentKHR>(ResolveVkFunction("vkQueuePresentKHR"));
-    if (!original || !pPresentInfo)
+    const bool foreignDevice = (qFound && qi.device != VK_NULL_HANDLE && device != VK_NULL_HANDLE && qi.device != device);
+    if (!original || !pPresentInfo || foreignDevice)
         return original ? original(queue, pPresentInfo) : VK_ERROR_INITIALIZATION_FAILED;
 
     // Vulkan presents never go through the DXGI Present hook, so the hotkey
@@ -987,23 +1037,12 @@ VKAPI_ATTR VkResult VKAPI_CALL MyVkQueuePresentKHR(VkQueue queue, const VkPresen
     opti_menu::Tick();
 
     // Initialize the Vulkan renderer once the device + queue are known (idempotent).
-    {
-        VkInstance instance;
-        VkPhysicalDevice phys;
-        VkDevice device;
-        uint32_t family;
-        VkQueue gq;
-        HWND window;
-        {
-            std::lock_guard<std::mutex> lk(g_mutex);
-            instance = g_vk.instance;
-            phys = g_vk.physicalDevice;
-            device = g_vk.device;
-            family = g_vk.graphicsQueueFamily;
-            gq = g_vk.graphicsQueue;
-            window = g_vk.window;
-        }
-        if (device != VK_NULL_HANDLE && gq != VK_NULL_HANDLE)
+    // Prefer the present queue when it belongs to the graphics family so initial
+    // uploads remain externally synchronized with this presenting thread.
+    if (device != VK_NULL_HANDLE) {
+        if (qFound && qi.family == family)
+            render::InitVulkan(instance, phys, device, family, queue, window);
+        else if (!qFound && gq != VK_NULL_HANDLE)
             render::InitVulkan(instance, phys, device, family, gq, window);
     }
 
@@ -1036,24 +1075,27 @@ VKAPI_ATTR VkResult VKAPI_CALL MyVkCreateSwapchainKHR(VkDevice device, const VkS
                                                       VkSwapchainKHR* pSwapchain)
 {
     PFN_vkCreateSwapchainKHR fn = nullptr;
+    bool trackedDevice = false;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        memcpy(&fn, &g_origVkCreateSwapchainKHR, sizeof(fn));
+        trackedDevice = (g_vk.device != VK_NULL_HANDLE && device == g_vk.device);
+        void* origPtr = (trackedDevice && g_vkDeviceCreateSwapchainKHR) ? g_vkDeviceCreateSwapchainKHR
+                                                                        : g_origVkCreateSwapchainKHR;
+        memcpy(&fn, &origPtr, sizeof(fn));
+        phys = g_vk.physicalDevice;
     }
     if (!fn)
         fn = reinterpret_cast<PFN_vkCreateSwapchainKHR>(ResolveVkFunction("vkCreateSwapchainKHR"));
     if (!fn)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (!trackedDevice || !pCreateInfo)
+        return fn(device, pCreateInfo, pAllocator, pSwapchain);
 
     // Add SAMPLED/TRANSFER_SRC only when supported by the surface so we never
     // break swapchain creation on drivers/surfaces with restricted usage flags.
     VkSwapchainCreateInfoKHR info = *pCreateInfo;
     VkImageUsageFlags extra = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    VkPhysicalDevice phys = VK_NULL_HANDLE;
-    {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        phys = g_vk.physicalDevice;
-    }
     auto getCaps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
         ResolveVkFunction("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
     if (getCaps && phys != VK_NULL_HANDLE && pCreateInfo->surface != VK_NULL_HANDLE) {
@@ -1649,10 +1691,10 @@ bool QueryVulkanQueueFamily(VkQueue queue, uint32_t* outFamily)
     if (!queue || !outFamily)
         return false;
     std::lock_guard<std::mutex> lk(g_mutex);
-    auto it = g_vkQueueFamilies.find(queue);
-    if (it == g_vkQueueFamilies.end())
+    auto it = g_vkQueueInfo.find(queue);
+    if (it == g_vkQueueInfo.end())
         return false;
-    *outFamily = it->second;
+    *outFamily = it->second.family;
     return true;
 }
 
