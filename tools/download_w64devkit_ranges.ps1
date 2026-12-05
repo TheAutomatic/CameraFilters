@@ -2,7 +2,7 @@
 # retries, immune to proxies that kill long-lived connections.
 param(
     [string]$Url = 'https://github.com/skeeto/w64devkit/releases/download/v2.11.0/w64devkit-x64-2.11.0.7z.exe',
-    [string]$Out = 'C:\Users\Administrator\Documents\deepseek-harness\default-workspace\tools\w64devkit-x64-2.11.0.7z.exe',
+    [string]$Out = (Join-Path $PSScriptRoot 'w64devkit-x64-2.11.0.7z.exe'),
     [long]$TotalSize = 68801240,
     [long]$Chunk = 8MB
 )
@@ -43,4 +43,10 @@ $h = (Get-FileHash $Out -Algorithm SHA256).Hash.ToLower()
 Write-Host "size: $((Get-Item $Out).Length)"
 Write-Host "sha256: $h"
 Write-Host 'expect: 54c2bb9962e8a30c8270e34c5efc3d5fee579f53087fa7d435b95fbba2af7b2b'
-if ($h -eq '54c2bb9962e8a30c8270e34c5efc3d5fee579f53087fa7d435b95fbba2af7b2b') { Write-Host 'HASH OK' } else { Write-Host 'HASH MISMATCH' }
+if ($h -eq '54c2bb9962e8a30c8270e34c5efc3d5fee579f53087fa7d435b95fbba2af7b2b') {
+    Write-Host 'HASH OK'
+} else {
+    Write-Host 'HASH MISMATCH'
+    Remove-Item -Force -ErrorAction SilentlyContinue $Out
+    exit 1
+}

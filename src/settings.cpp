@@ -116,7 +116,19 @@ void Load()
     wchar_t backup[MAX_PATH + 8] = {};
     wcscpy_s(backup, g_iniPathW);
     wcscat_s(backup, L".bak");
-    CopyFileW(g_iniPathW, backup, TRUE);
+    CopyFileW(g_iniPathW, backup, FALSE);
+
+    // If the INI does not exist yet, create it with a UTF-16LE BOM so
+    // WritePrivateProfileStringW preserves non-ASCII paths (e.g. CJK LUT paths)
+    // instead of falling back to the legacy ANSI code page.
+    HANDLE hNew = CreateFileW(g_iniPathW, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hNew != INVALID_HANDLE_VALUE) {
+        const unsigned char bom[2] = { 0xFF, 0xFE };
+        DWORD written = 0;
+        WriteFile(hNew, bom, sizeof(bom), &written, nullptr);
+        CloseHandle(hNew);
+    }
 
     std::string utf8 = ToUtf8(g_iniPathW);
     strncpy_s(g_iniPathUtf8, utf8.c_str(), sizeof(g_iniPathUtf8) - 1);

@@ -75,5 +75,8 @@ struct VulkanCapture {
 };
 const VulkanCapture* Vulkan();
 
+// Returns true if the queue family of `queue` was recorded from vkGetDeviceQueue(2).
+bool QueryVulkanQueueFamily(VkQueue queue, uint32_t* outFamily);
+
 } // namespace hooks
 } // namespace cfx

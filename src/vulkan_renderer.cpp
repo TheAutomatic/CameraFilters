@@ -76,6 +76,7 @@ struct VkFn {
     PFN_vkDestroyFence DestroyFence = nullptr;
     PFN_vkWaitForFences WaitForFences = nullptr;
     PFN_vkResetFences ResetFences = nullptr;
+    PFN_vkDeviceWaitIdle DeviceWaitIdle = nullptr;
     PFN_vkCreateCommandPool CreateCommandPool = nullptr;
     PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
     PFN_vkAllocateCommandBuffers AllocateCommandBuffers = nullptr;
@@ -167,11 +168,11 @@ private:
     bool CreateStaticObjects();
     bool CreatePipelinesForFormat(VkFormat fmt);
     void DestroyPipelines();
-    bool CreateTargets();
+    bool CreateTargets(VkQueue submitQueue);
     void DestroyTargets();
     void RebuildSwapchain();
     void WaitAllSlots();
-    void EnsureImGui();
+    void EnsureImGui(VkQueue submitQueue);
     void ShutdownImGui();
     void MaybeRefreshLut(VkQueue queue);
     void RecordPasses(VkCommandBuffer cb, const FrameSlot& slot, uint32_t imageIndex, bool bloomOn, bool menuOpen);
@@ -261,6 +262,7 @@ private:
     std::vector<VkImage> scImages_;
     std::vector<VkImageView> scViews_;
     std::vector<VkFramebuffer> fbFinal_;
+    std::vector<VkSemaphore> scRenderFinished_;
 
     bool imguiInited_ = false;
     unsigned frame_ = 0;
@@ -352,6 +354,7 @@ bool VkRenderer::LoadFunctions()
     D(DestroyFence);
     D(WaitForFences);
     D(ResetFences);
+    D(DeviceWaitIdle);
     D(CreateCommandPool);
     D(DestroyCommandPool);
     D(AllocateCommandBuffers);
@@ -913,7 +916,7 @@ bool VkRenderer::CreateStaticObjects()
     return true;
 }
 
-bool VkRenderer::CreateTargets()
+bool VkRenderer::CreateTargets(VkQueue submitQueue)
 {
     DestroyTargets();
 
@@ -969,7 +972,7 @@ bool VkRenderer::CreateTargets()
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1;
     si.pCommandBuffers = &uploadCb_;
-    if (vk.QueueSubmit(queue_, 1, &si, uploadFence_) == VK_SUCCESS)
+    if (vk.QueueSubmit(submitQueue, 1, &si, uploadFence_) == VK_SUCCESS)
         vk.WaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
 
     RefreshStaticDescriptorSets();
@@ -1018,6 +1021,9 @@ void VkRenderer::DestroyTargets()
 
 void VkRenderer::RebuildSwapchain()
 {
+    for (auto sem : scRenderFinished_)
+        vk.DestroySemaphore(device_, sem, nullptr);
+    scRenderFinished_.clear();
     for (auto fb : fbFinal_)
         vk.DestroyFramebuffer(device_, fb, nullptr);
     fbFinal_.clear();
@@ -1056,6 +1062,10 @@ void VkRenderer::RebuildSwapchain()
         VkFramebuffer fb = VK_NULL_HANDLE;
         vk.CreateFramebuffer(device_, &fbci, nullptr, &fb);
         fbFinal_.push_back(fb);
+        VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        VkSemaphore sem = VK_NULL_HANDLE;
+        vk.CreateSemaphore(device_, &sci, nullptr, &sem);
+        scRenderFinished_.push_back(sem);
     }
 }
 
@@ -1231,7 +1241,7 @@ void VkRenderer::ShutdownImGui()
     menu::ReleaseRendererBackend(this);
 }
 
-void VkRenderer::EnsureImGui()
+void VkRenderer::EnsureImGui(VkQueue submitQueue)
 {
     if (imguiInited_)
         return;
@@ -1247,10 +1257,10 @@ void VkRenderer::EnsureImGui()
     info.PhysicalDevice = phys_;
     info.Device = device_;
     info.QueueFamily = family_;
-    info.Queue = queue_;
+    info.Queue = submitQueue;
     info.DescriptorPoolSize = 32;
-    info.MinImageCount = static_cast<uint32_t>(scImages_.size());
-    info.ImageCount = static_cast<uint32_t>(scImages_.size());
+    info.MinImageCount = std::max(2u, static_cast<uint32_t>(scImages_.size()));
+    info.ImageCount = std::max(static_cast<uint32_t>(scImages_.size()), kSlots);
     info.PipelineInfoMain.RenderPass = rpFinal_;
     info.PipelineInfoMain.Subpass = 0;
     info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
@@ -1291,7 +1301,7 @@ bool VkRenderer::Init(VkInstance instance, VkPhysicalDevice phys, VkDevice devic
 
     if (sc_ != VK_NULL_HANDLE)
         RebuildSwapchain();
-    if (!CreateTargets())
+    if (!CreateTargets(queue_))
         return false;
 
     ready_ = true;
@@ -1301,7 +1311,13 @@ bool VkRenderer::Init(VkInstance instance, VkPhysicalDevice phys, VkDevice devic
 VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vkQueuePresentKHR original)
 {
     std::lock_guard<std::recursive_mutex> lk(g_mutex);
-    if (!ready_ || !info || info->swapchainCount == 0)
+    if (!ready_ || !info || info->swapchainCount != 1 || !info->pSwapchains || !info->pImageIndices)
+        return original(queue, info);
+
+    // Command pools belong to family_; if the game presents on a queue from a
+    // different family, bypass instead of submitting mismatched command buffers.
+    uint32_t presentFamily = UINT32_MAX;
+    if (hooks::QueryVulkanQueueFamily(queue, &presentFamily) && presentFamily != family_)
         return original(queue, info);
 
     const bool wantFilter = g_settings.enabled && !filter::CompareActive();
@@ -1316,30 +1332,40 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
         return original(queue, info); // zero-overhead passthrough
 
     const hooks::VulkanCapture* cap = hooks::Vulkan();
-    const bool formatChanged = (cap->swapchain != VK_NULL_HANDLE && cap->swapchainFormat != scFormat_);
-    const bool scChanged =
-        (cap->swapchain != VK_NULL_HANDLE &&
-         (cap->swapchain != sc_ || cap->swapchainExtent.width != scExtent_.width ||
-          cap->swapchainExtent.height != scExtent_.height || formatChanged));
-    if (scChanged) {
-        WaitAllSlots();
-        sc_ = cap->swapchain;
-        scFormat_ = cap->swapchainFormat;
-        scColorSpace_ = cap->swapchainColorSpace;
-        scExtent_ = cap->swapchainExtent;
-        if (formatChanged) {
-            ShutdownImGui();
-            if (!CreatePipelinesForFormat(scFormat_))
+    if (cap->swapchain != VK_NULL_HANDLE && info->pSwapchains[0] == cap->swapchain) {
+        const bool formatChanged = (cap->swapchainFormat != scFormat_);
+        const bool scChanged =
+            (cap->swapchain != sc_ || cap->swapchainExtent.width != scExtent_.width ||
+             cap->swapchainExtent.height != scExtent_.height || formatChanged);
+        if (scChanged) {
+            // Wait for device idle (not just filter fences) so the presentation
+            // engine is done waiting on the old swapchain's render-finished semaphores.
+            if (vk.DeviceWaitIdle)
+                vk.DeviceWaitIdle(device_);
+            WaitAllSlots();
+            sc_ = cap->swapchain;
+            scFormat_ = cap->swapchainFormat;
+            scColorSpace_ = cap->swapchainColorSpace;
+            scExtent_ = cap->swapchainExtent;
+            if (formatChanged) {
+                ShutdownImGui();
+                if (!CreatePipelinesForFormat(scFormat_)) {
+                    sc_ = VK_NULL_HANDLE;
+                    scFormat_ = VK_FORMAT_UNDEFINED;
+                    return original(queue, info);
+                }
+            }
+            RebuildSwapchain();
+            if (!CreateTargets(queue)) {
+                sc_ = VK_NULL_HANDLE;
                 return original(queue, info);
+            }
+        } else {
+            scColorSpace_ = cap->swapchainColorSpace;
         }
-        RebuildSwapchain();
-        if (!CreateTargets())
-            return original(queue, info);
-    } else if (cap->swapchain != VK_NULL_HANDLE) {
-        scColorSpace_ = cap->swapchainColorSpace;
     }
 
-    if (sc_ == VK_NULL_HANDLE || scImages_.empty())
+    if (sc_ == VK_NULL_HANDLE || scImages_.empty() || info->pSwapchains[0] != sc_)
         return original(queue, info);
 
     uint32_t imageIndex = info->pImageIndices[0];
@@ -1350,7 +1376,7 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
     if (menuOpen) {
         prevCtx = ImGui::GetCurrentContext();
         menu::MakeCurrent();
-        EnsureImGui();
+        EnsureImGui(queue);
     }
     const bool drawMenu = menuOpen && imguiInited_;
     if (!wantFilter && !drawMenu) {
@@ -1422,8 +1448,11 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
     si.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
     si.commandBufferCount = 1;
     si.pCommandBuffers = &slot.cb;
+    VkSemaphore renderSem = (imageIndex < scRenderFinished_.size() && scRenderFinished_[imageIndex] != VK_NULL_HANDLE)
+                                ? scRenderFinished_[imageIndex]
+                                : slot.sem;
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &slot.sem;
+    si.pSignalSemaphores = &renderSem;
     vk.ResetFences(device_, 1, &slot.fence);
     if (vk.QueueSubmit(queue, 1, &si, slot.fence) != VK_SUCCESS)
         return original(queue, info);
@@ -1439,7 +1468,7 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
 
     VkPresentInfoKHR pi = *info;
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &slot.sem;
+    pi.pWaitSemaphores = &renderSem;
     return original(queue, &pi);
 }
 
@@ -1448,8 +1477,13 @@ void VkRenderer::Destroy()
     std::lock_guard<std::recursive_mutex> lk(g_mutex);
     if (!device_ || !vk.DestroyImage)
         return;
+    if (ready_ && vk.DeviceWaitIdle)
+        vk.DeviceWaitIdle(device_);
     WaitAllSlots();
     ShutdownImGui();
+    for (auto sem : scRenderFinished_)
+        vk.DestroySemaphore(device_, sem, nullptr);
+    scRenderFinished_.clear();
     for (auto fb : fbFinal_)
         vk.DestroyFramebuffer(device_, fb, nullptr);
     fbFinal_.clear();

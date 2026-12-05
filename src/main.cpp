@@ -88,6 +88,11 @@ DWORD WINAPI InstallThread(void*)
     InterlockedExchange(&g_workerStarted, 1);
     LoadSettingsOnce(g_initSource.load(std::memory_order_relaxed));
     if (InterlockedCompareExchange(&g_detaching, 0, 0) == 0) {
+        // Pin this module in memory once hooks are installed so FreeLibrary
+        // cannot unmap code while inline hooks, detours, or WndProc remain live.
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(&InstallThread), &pinned);
         cfx::hooks::Install(false);
         InterlockedExchange(&g_initDone, 1);
     }

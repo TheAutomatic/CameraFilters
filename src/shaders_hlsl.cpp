@@ -180,14 +180,17 @@ float3 ApplyLevels(float3 c)
 // ACES fit constants: Krzysztof Narkowicz, "ACES Filmic Tone Mapping Curve".
 float3 ApplyToneCurve(float3 c)
 {
-    float3 t = c;
+    // Clamp negative out-of-gamut components before evaluating rational tone
+    // curves (Reinhard divides by 0 at c == -1; ACES flips sign for c < 0).
+    float3 p = max(c, 0.0);
+    float3 t = p;
     if (toneCurve > 2.5)
-        t = 1.0 - exp(-max(c, 0.0));                 // stable filmic shoulder
+        t = 1.0 - exp(-p);                                        // stable filmic shoulder
     else if (toneCurve > 1.5)
-        t = c / (1.0 + c);                            // Reinhard
+        t = p / (1.0 + p);                                        // Reinhard
     else if (toneCurve > 0.5) {
         const float a = 2.51, b = 0.03, cc = 2.43, d = 0.59, e = 0.14;
-        t = saturate((c * (a * c + b)) / (c * (cc * c + d) + e)); // ACES fit
+        t = saturate((p * (a * p + b)) / (p * (cc * p + d) + e)); // ACES fit
     }
     return lerp(c, t, saturate(curveStrength));
 }
@@ -211,7 +214,9 @@ float3 ApplyColorGradingLinear(float3 c)
     // for the common gamma = 1 case.
     if (abs(gamma - 1.0) > 1e-4)
         c = pow(max(c, 0.0), 1.0 / max(gamma, 1e-4));
-    return max(c, 0.0);
+    // Leave out-of-gamut negative components intact so GamutMapLinear can
+    // compress them and scRGB wide-gamut colors are not prematurely clipped.
+    return c;
 }
 
 float3 DecodeToWorkLinear(float3 c)
@@ -605,9 +610,15 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     if (flags & FLAG_LUT)
     {
         float3 beforeLut = c;
-        float3 lc = clamp(c, 0.0, 1.0);
+        // On scRGB (linear nits/80), shape through PQ so highlights > 80 nits
+        // are not clipped to 1.0 when sampling the [0, 1] 3D LUT.
+        const bool scrgbLut = (flags & FLAG_SCRGB) != 0;
+        float3 lc = scrgbLut ? FromDisplayLinear(ToDisplayLinearSCRGB(c)) : c;
+        lc = clamp(lc, 0.0, 1.0);
         float3 uvw = lc * ((lutSize - 1.0) / lutSize) + (0.5 / lutSize);
         c = tLut.SampleLevel(sLinear, uvw, 0.0).rgb;
+        if (scrgbLut)
+            c = FromDisplayLinearSCRGB(ToDisplayLinear(c));
         c = lerp(c, beforeLut, hudGrade);
     }
 
