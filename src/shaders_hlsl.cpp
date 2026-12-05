@@ -180,14 +180,17 @@ float3 ApplyLevels(float3 c)
 // ACES fit constants: Krzysztof Narkowicz, "ACES Filmic Tone Mapping Curve".
 float3 ApplyToneCurve(float3 c)
 {
-    float3 t = c;
+    // Clamp negative out-of-gamut components before evaluating rational tone
+    // curves (Reinhard divides by 0 at c == -1; ACES flips sign for c < 0).
+    float3 p = max(c, 0.0);
+    float3 t = p;
     if (toneCurve > 2.5)
-        t = 1.0 - exp(-max(c, 0.0));                 // stable filmic shoulder
+        t = 1.0 - exp(-p);                                        // stable filmic shoulder
     else if (toneCurve > 1.5)
-        t = c / (1.0 + c);                            // Reinhard
+        t = p / (1.0 + p);                                        // Reinhard
     else if (toneCurve > 0.5) {
         const float a = 2.51, b = 0.03, cc = 2.43, d = 0.59, e = 0.14;
-        t = saturate((c * (a * c + b)) / (c * (cc * c + d) + e)); // ACES fit
+        t = saturate((p * (a * p + b)) / (p * (cc * p + d) + e)); // ACES fit
     }
     return lerp(c, t, saturate(curveStrength));
 }

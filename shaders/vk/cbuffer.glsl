@@ -156,15 +156,18 @@ vec3 ApplyLevels(vec3 c)
 // ACES fit constants: Krzysztof Narkowicz, "ACES Filmic Tone Mapping Curve".
 vec3 ApplyToneCurve(vec3 c)
 {
-    vec3 t = c;
+    // Clamp negative out-of-gamut components before evaluating rational tone
+    // curves (Reinhard divides by 0 at c == -1; ACES flips sign for c < 0).
+    vec3 p = max(c, vec3(0.0));
+    vec3 t = p;
     if (ubo.toneCurve > 2.5)
-        t = vec3(1.0) - exp(-max(c, vec3(0.0)));
+        t = vec3(1.0) - exp(-p);
     else if (ubo.toneCurve > 1.5)
-        t = c / (vec3(1.0) + c);
+        t = p / (vec3(1.0) + p);
     else if (ubo.toneCurve > 0.5)
     {
         const float a = 2.51, b = 0.03, cc = 2.43, d = 0.59, e = 0.14;
-        t = clamp((c * (a * c + b)) / (c * (cc * c + d) + e), 0.0, 1.0);
+        t = clamp((p * (a * p + b)) / (p * (cc * p + d) + e), 0.0, 1.0);
     }
     return mix(c, t, clamp(ubo.curveStrength, 0.0, 1.0));
 }
