@@ -1351,6 +1351,7 @@ VkResult VkRenderer::Present(VkQueue queue, const VkPresentInfoKHR* info, PFN_vk
                 ShutdownImGui();
                 if (!CreatePipelinesForFormat(scFormat_)) {
                     sc_ = VK_NULL_HANDLE;
+                    scFormat_ = VK_FORMAT_UNDEFINED;
                     return original(queue, info);
                 }
             }
@@ -1476,6 +1477,8 @@ void VkRenderer::Destroy()
     std::lock_guard<std::recursive_mutex> lk(g_mutex);
     if (!device_ || !vk.DestroyImage)
         return;
+    if (vk.DeviceWaitIdle)
+        vk.DeviceWaitIdle(device_);
     WaitAllSlots();
     ShutdownImGui();
     for (auto sem : scRenderFinished_)
